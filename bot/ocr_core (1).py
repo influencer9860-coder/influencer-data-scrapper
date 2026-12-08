@@ -319,7 +319,7 @@ class EmailEngine:
         candidate = re.split(r"\.{2,}|…", raw_candidate)[0]
         candidate = re.sub(r"(?i)(\.(?:com|in|co\.in|org|net|io|ai|me|co|app|agency|media))(?:\s*(?:and\s*\d+\s*more|more).*)$", r"\1", candidate)
         candidate = candidate.replace("(at)", "@").replace("[at]", "@")
-        candidate = re.sub(r"\s+", "", candidate).strip(_TRIM_CHARS)
+        candidate = candidate.strip(_TRIM_CHARS)
 
         match = EMAIL_RE.search(candidate)
         if not match:
@@ -330,6 +330,18 @@ class EmailEngine:
             return None
 
         local_part, domain = email.split("@", 1)
+
+        # OCR can flatten a bio sentence into one token. Recover only when the
+        # suffix exactly matches the creator handle with punctuation removed.
+        glued_prefix = re.match(r"(?i)^(?:dmmeforcollabs?or|dmforcollabs?or)", local_part)
+        if glued_prefix:
+            handle = re.sub(r"[._]", "", (matched_username or "").lower())
+            suffix = local_part[glued_prefix.end():]
+            if len(handle) < 4 or suffix != handle:
+                log.info("[EMAIL] Rejected ambiguous bio prefix")
+                return None
+            local_part = suffix
+            log.info("[EMAIL] Recovered handle-matching address from a joined bio phrase")
 
         # 1. Strip common prefix words
         local_part = re.sub(
@@ -470,7 +482,6 @@ def _email_candidates_from_lines(all_lines: list[str], username: str | None = No
         has_indicator = bool(email_indicator_pattern.search(line))
         norm = re.sub(r"[|¦•·/\\]", " ", line)
         norm = re.sub(r"@\s+", "@", norm)
-        norm = re.sub(r"([a-zA-Z0-9_.-]+)\s*\.\s*([a-zA-Z0-9_.-]+)", r"\1.\2", norm)
 
         for token in norm.split():
             if token.startswith("@"):
@@ -497,30 +508,17 @@ _PROVIDER_WORDS = r"(?:gmail|googlemail|yahoo|outlook|hotmail|icloud|live|rediff
 
 
 def _email_fallback(items: list[dict], username: str | None) -> list[tuple[int, str]]:
-    """Only used when the normal scan found NO email.
-
-    Handles emails that OCR broke into separate boxes ('name' + '@gmail.com'),
-    '@gmail com' / '@gmailcom' / '@gmail,com' glitches, and wrapped lines.
-    """
-    ordered = sorted(items, key=lambda it: (round(it["cy"], 3), it["x1"]))
+    """Retry provider punctuation repairs inside each OCR box."""
     texts = []
-    for it in ordered:
-        v = it["text"]
-        v = re.sub(r"(?i)@\s*(" + _PROVIDER_WORDS + r")\s*[,\s]\s*(com|in)\b", r"@\1.\2", v)
-        v = re.sub(r"(?i)@\s*(" + _PROVIDER_WORDS + r")(com)\b", r"@\1.\2", v)
-        texts.append(v.strip())
+    for item in items:
+        text = item["text"]
+        text = re.sub(r"(?i)@\s*(" + _PROVIDER_WORDS + r")\s*[,\s]\s*(com|in)\b", r"@\1.\2", text)
+        text = re.sub(r"(?i)@\s*(" + _PROVIDER_WORDS + r")(com)\b", r"@\1.\2", text)
+        texts.append(text)
 
-    combos = list(texts)
-    for a, b in zip(texts, texts[1:]):
-        if a and b:
-            combos.append(a + b)
-    for a, b, c in zip(texts, texts[1:], texts[2:]):
-        if a and b and c:
-            combos.append(a + b + c)
-
-    found = _email_candidates_from_lines(combos, username=username)
-    # lower priority than a normal hit; keep ordering by score
-    return [(max(1, s - 10), e) for s, e in found]
+    # Preserve word and box boundaries so a nearby phrase cannot become part of an address.
+    return [(max(1, score - 10), address)
+            for score, address in _email_candidates_from_lines(texts, username=username)]
 
 
 def _extract_from_boxes(boxes_data: list, full_w: int, full_h: int) -> dict:
